@@ -2,7 +2,7 @@
 name = "tcris"
 version = "0.1.0"
 description = "Temporal Cancer Recurrence Intelligence System - AI-Powered Bladder Cancer Prediction Platform"
-authors = ["Your Name <your.email@example.com>"]
+authors = ["Shravan Revanna <shravanrevanna@gmail.com>"]
 readme = "README.md"
 packages = [{include = "tcris", from = "src"}]
 
