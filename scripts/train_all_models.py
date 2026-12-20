@@ -177,6 +177,29 @@ def train_lstm_model(X_train, y_time_train, y_event_train):
     return model
 
 
+def rank_normalize(scores):
+    """Map scores to [0, 1] by rank so models on different scales can be averaged."""
+    scores = np.asarray(scores, dtype=float).ravel()
+    if len(scores) < 2:
+        return np.zeros_like(scores)
+    ranks = scores.argsort().argsort().astype(float)
+    return ranks / (len(scores) - 1)
+
+
+def model_risk_scores(models, X_test):
+    """Return each model's risk score (higher = higher risk of early recurrence)."""
+    scores = []
+    if "cox" in models:
+        scores.append(models["cox"].predict_partial_hazard(X_test).values)
+    if "rsf" in models:
+        scores.append(models["rsf"].predict(X_test.values))
+    if "lstm" in models:
+        with torch.no_grad():
+            # The LSTM regresses log survival time, so negate it to get risk.
+            scores.append(-models["lstm"](torch.FloatTensor(X_test.values)).numpy().ravel())
+    return scores
+
+
 def evaluate_models(models, X_test, y_time_test, y_event_test):
     """Evaluate all models."""
     from sksurv.metrics import concordance_index_censored
@@ -196,9 +219,11 @@ def evaluate_models(models, X_test, y_time_test, y_event_test):
     # RSF model
     if "rsf" in models:
         rsf = models["rsf"]
+        # sksurv's RandomSurvivalForest.predict() already returns a risk score
+        # (higher = earlier event), so it must NOT be negated.
         risk_scores = rsf.predict(X_test.values)
         c_index = concordance_index_censored(
-            y_event_test.astype(bool), y_time_test, -risk_scores  # RSF returns survival, we want risk
+            y_event_test.astype(bool), y_time_test, risk_scores
         )[0]
         results["rsf"] = {"c_index": c_index}
         logger.info(f"RSF C-index: {c_index:.3f}")
@@ -215,16 +240,13 @@ def evaluate_models(models, X_test, y_time_test, y_event_test):
         results["lstm"] = {"c_index": c_index}
         logger.info(f"LSTM C-index: {c_index:.3f}")
 
-    # Ensemble (simple average of risk scores)
+    # Ensemble: average of per-model risk *ranks*. The raw scores live on
+    # different scales (partial hazard, cumulative hazard, log-time), so
+    # averaging them directly lets one model dominate.
     if len(models) > 1:
-        ensemble_risk = np.zeros(len(X_test))
-        if "cox" in models:
-            ensemble_risk += cox.predict_partial_hazard(X_test).values / len(models)
-        if "rsf" in models:
-            ensemble_risk += -rsf.predict(X_test.values) / len(models)
-        if "lstm" in models:
-            with torch.no_grad():
-                ensemble_risk += -lstm(X_test_tensor).numpy() / len(models)
+        ensemble_risk = np.mean(
+            [rank_normalize(r) for r in model_risk_scores(models, X_test)], axis=0
+        )
 
         c_index = concordance_index_censored(
             y_event_test.astype(bool), y_time_test, ensemble_risk
@@ -240,6 +262,10 @@ def main():
     logger.info("=" * 70)
     logger.info("T-CRIS Model Training Pipeline")
     logger.info("=" * 70)
+
+    # Reproducible runs: the LSTM weights are otherwise randomly initialised.
+    np.random.seed(42)
+    torch.manual_seed(42)
 
     # Prepare data
     (X_train, X_test, y_time_train, y_time_test,
